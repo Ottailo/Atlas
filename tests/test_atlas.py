@@ -164,6 +164,59 @@ class AtlasTests(unittest.TestCase):
         self.assertEqual(code_fail, 1)
         self.assertFalse(payload_fail["healthy"])
 
+    def test_compose_non_localhost_port_and_dockerfile_and_gha_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compose = root / "docker-compose.yml"
+            compose.write_text(
+                "services:\n"
+                "  api:\n"
+                "    image: python:3.13-slim\n"
+                "    user: '1000:1000'\n"
+                "    mem_limit: 256m\n"
+                "    security_opt:\n"
+                "      - no-new-privileges:true\n"
+                "    healthcheck:\n"
+                "      test: ['CMD', 'true']\n"
+                "    volumes:\n"
+                "      - '1000:1000'\n"
+                "    ports:\n"
+                "      - '0.0.0.0:8000:8000'\n",
+                encoding="utf-8",
+            )
+            code_c, payload_c = atlas.run_compose_lint(compose)
+            self.assertEqual(code_c, 1)
+            port_findings = [f for f in payload_c["findings"] if f["rule"] == "compose-non-localhost-port"]
+            self.assertEqual(len(port_findings), 1)
+            self.assertIn("0.0.0.0:8000:8000", port_findings[0]["message"])
+
+            bad_df = root / "Dockerfile"
+            bad_df.write_text(
+                "FROM python:latest\n"
+                "ENV OPENAI_API_KEY=sk-123\n"
+                "RUN apt-get update && apt-get install -y curl\n",
+                encoding="utf-8",
+            )
+            code_df, payload_df = atlas.run_dockerfile_lint(bad_df)
+            self.assertEqual(code_df, 1)
+            df_rules = {f["rule"] for f in payload_df["findings"]}
+            self.assertTrue({"dockerfile-latest-tag", "dockerfile-secret-in-env", "dockerfile-root-user"}.issubset(df_rules))
+
+            wf = root / "ci.yml"
+            wf.write_text(
+                "on: [pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/checkout@main\n"
+                "      - run: echo ${{ github.event.pull_request.title }}\n",
+                encoding="utf-8",
+            )
+            code_gha, payload_gha = atlas.run_gha_lint(wf)
+            self.assertEqual(code_gha, 1)
+            gha_rules = {f["rule"] for f in payload_gha["findings"]}
+            self.assertEqual(
+                gha_rules,
+                {"gha-missing-permissions", "gha-missing-timeout", "gha-unpinned-action", "gha-script-injection"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

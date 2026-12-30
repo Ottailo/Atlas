@@ -142,16 +142,20 @@ def _check_tcp(host: str, port: int, timeout: float) -> dict[str, Any]:
         return {"target": f"{host}:{port}", "healthy": False, "error": str(exc)}
 
 
-def _check_http(url: str, timeout: float) -> dict[str, Any]:
+def _check_http(url: str, timeout: float, role: str = "http") -> dict[str, Any]:
     start = time.perf_counter()
     req = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             ms = round((time.perf_counter() - start) * 1000, 2)
             ok = 200 <= resp.status < 400
-            return {"target": url, "healthy": ok, "status": resp.status, "latency_ms": ms}
+            return {"target": url, "role": role, "healthy": ok, "state": "ready" if ok else "unhealthy", "status": resp.status, "latency_ms": ms}
+    except urllib.error.HTTPError as exc:
+        ms = round((time.perf_counter() - start) * 1000, 2)
+        state = "loading" if exc.code == 503 else "down"
+        return {"target": url, "role": role, "healthy": False, "state": state, "status": exc.code, "latency_ms": ms, "error": str(exc)}
     except (urllib.error.URLError, OSError) as exc:
-        return {"target": url, "healthy": False, "error": str(exc)}
+        return {"target": url, "role": role, "healthy": False, "state": "down", "error": str(exc)}
 
 
 def run_service_health(
@@ -159,16 +163,26 @@ def run_service_health(
     ports: list[str] | None = None,
     preset: str | None = None,
     timeout: float = 2.0,
+    liveness_urls: list[str] | None = None,
+    readiness_urls: list[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    explicit_targets = False
+    explicit_count = 0
 
     for url in urls or []:
-        explicit_targets = True
-        results.append(_check_http(url, timeout))
+        explicit_count += 1
+        results.append(_check_http(url, timeout, role="http"))
+
+    for url in liveness_urls or []:
+        explicit_count += 1
+        results.append(_check_http(url, timeout, role="liveness"))
+
+    for url in readiness_urls or []:
+        explicit_count += 1
+        results.append(_check_http(url, timeout, role="readiness"))
 
     for spec in ports or []:
-        explicit_targets = True
+        explicit_count += 1
         if ":" in spec:
             host, port_str = spec.rsplit(":", 1)
         else:
@@ -181,12 +195,7 @@ def run_service_health(
             res["service"] = name
             results.append(res)
 
-    if explicit_targets:
-        explicit_count = len(urls or []) + len(ports or [])
-        passed = all(r["healthy"] for r in results[:explicit_count])
-    else:
-        passed = True
-
+    passed = all(r["healthy"] for r in results[:explicit_count]) if explicit_count else True
     return (0 if passed else 1), {"passed": passed, "checks": results}
 
 
@@ -228,6 +237,33 @@ def _get_ram_gb() -> tuple[float | None, float | None]:
     return None, None
 
 
+def _get_gpu_vram_gb() -> tuple[float | None, float | None]:
+    """Query total and free GPU VRAM (GB) via nvidia-smi if available."""
+    nvsmi = shutil.which("nvidia-smi")
+    if not nvsmi:
+        return None, None
+    try:
+        proc = subprocess.run(
+            [nvsmi, "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None, None
+        total_mib = 0.0
+        free_mib = 0.0
+        for line in proc.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) == 2:
+                total_mib += float(parts[0])
+                free_mib += float(parts[1])
+        return round(total_mib / 1024.0, 2), round(free_mib / 1024.0, 2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None
+
+
 def run_budget_check(
     target: Path,
     min_disk_gb: float = 1.0,
@@ -239,6 +275,7 @@ def run_budget_check(
     disk_free_gb = round(usage.free / gib, 2)
     disk_total_gb = round(usage.total / gib, 2)
     ram_total_gb, ram_avail_gb = _get_ram_gb()
+    gpu_vram_total_gb, gpu_vram_free_gb = _get_gpu_vram_gb()
     cpu_cores = os.cpu_count() or 1
 
     issues: list[str] = []
@@ -259,6 +296,8 @@ def run_budget_check(
         "disk_total_gb": disk_total_gb,
         "ram_total_gb": ram_total_gb,
         "ram_avail_gb": ram_avail_gb,
+        "gpu_vram_total_gb": gpu_vram_total_gb,
+        "gpu_vram_free_gb": gpu_vram_free_gb,
         "model_required_gb": required_with_kv,
         "issues": issues,
     }
@@ -392,6 +431,25 @@ def run_compose_lint(target: Path) -> tuple[int, dict[str, Any]]:
         if re.search(r"^\s+privileged\s*:\s*true\b", block, re.MULTILINE):
             findings.append({"rule": "compose-privileged", "severity": "critical", "target": name, "message": f"Service '{name}' sets privileged: true"})
 
+        in_ports = False
+        ports_indent = -1
+        for raw_line in block.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if stripped == "ports:":
+                in_ports = True
+                ports_indent = indent
+                continue
+            if in_ports:
+                if indent <= ports_indent:
+                    in_ports = False
+                elif stripped.startswith("-"):
+                    spec = stripped[1:].strip().strip("'\"")
+                    if ":" in spec and re.match(r"^(?:0\.0\.0\.0:|\d+:)", spec) and not spec.startswith(("127.0.0.1:", "localhost:", "[::1]:")):
+                        findings.append({"rule": "compose-non-localhost-port", "severity": "medium", "target": name, "message": f"Service '{name}' binds port '{spec}' without 127.0.0.1/localhost"})
+
     passed = len(findings) == 0
     return (0 if passed else 1), {
         "passed": passed,
@@ -508,6 +566,94 @@ def run_llm_probe(
     }
 
 
+def run_dockerfile_lint(target: Path) -> tuple[int, dict[str, Any]]:
+    """Lint a Dockerfile for non-root USER, pinned FROM, secret hygiene, and apt cleanup."""
+    if not target.is_file():
+        return 2, {"passed": False, "path": str(target), "issues": [f"File not found: {target}"], "findings": []}
+
+    text = target.read_text(encoding="utf-8", errors="replace")
+    findings: list[dict[str, str]] = []
+    last_user: str | None = None
+    has_healthcheck = False
+
+    for idx, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        upper = line.upper()
+        if upper.startswith("FROM "):
+            img = line.split()[1] if len(line.split()) > 1 else ""
+            last_part = img.rsplit("/", 1)[-1]
+            if img.endswith(":latest") or (":" not in last_part and "@sha256:" not in img and not img.startswith("$")):
+                findings.append({"rule": "dockerfile-latest-tag", "code": "DKL-DI-0006", "severity": "medium", "target": f"line:{idx}", "message": f"Line {idx}: FROM '{img}' uses :latest or untagged image"})
+        elif upper.startswith("USER "):
+            last_user = line.split()[1].strip() if len(line.split()) > 1 else ""
+        elif upper.startswith("HEALTHCHECK "):
+            has_healthcheck = True
+        elif upper.startswith(("ENV ", "ARG ")) and re.search(r"\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|API_KEY)\b\s*=", line):
+            findings.append({"rule": "dockerfile-secret-in-env", "code": "DKL-DI-0005", "severity": "high", "target": f"line:{idx}", "message": f"Line {idx}: secret-like ENV/ARG detected; use RUN --mount=type=secret"})
+        elif upper.startswith("ADD ") and re.search(r"https?://", line, re.IGNORECASE):
+            findings.append({"rule": "dockerfile-add-remote-url", "code": "DKL-DI-0004", "severity": "medium", "target": f"line:{idx}", "message": f"Line {idx}: avoid ADD with remote URL; use curl/COPY + checksum"})
+        elif upper.startswith("EXPOSE ") and re.search(r"\b22\b", line):
+            findings.append({"rule": "dockerfile-expose-ssh", "code": "CIS-DI-0008", "severity": "high", "target": f"line:{idx}", "message": f"Line {idx}: exposing SSH port 22 in container"})
+        elif "apt-get install" in line:
+            if "--no-install-recommends" not in line:
+                findings.append({"rule": "dockerfile-apt-recommends", "code": "DKL-LI-0003", "severity": "low", "target": f"line:{idx}", "message": f"Line {idx}: apt-get install missing --no-install-recommends"})
+            if "/var/lib/apt/lists" not in text:
+                findings.append({"rule": "dockerfile-apt-cleanup", "code": "DKL-LI-0003", "severity": "low", "target": f"line:{idx}", "message": f"Line {idx}: apt-get install without rm -rf /var/lib/apt/lists/*"})
+
+    if not last_user or last_user.lower() in {"root", "0", "0:0"}:
+        findings.append({"rule": "dockerfile-root-user", "code": "CIS-DI-0001", "severity": "high", "target": "USER", "message": "Dockerfile runs as root or omits non-root USER"})
+    if not has_healthcheck:
+        findings.append({"rule": "dockerfile-missing-healthcheck", "code": "CIS-DI-0006", "severity": "low", "target": "HEALTHCHECK", "message": "Dockerfile lacks HEALTHCHECK"})
+
+    passed = len(findings) == 0
+    return (0 if passed else 1), {
+        "passed": passed,
+        "path": str(target),
+        "finding_count": len(findings),
+        "findings": findings,
+        "issues": [f["message"] for f in findings],
+    }
+
+
+def run_gha_lint(target: Path) -> tuple[int, dict[str, Any]]:
+    """Lint GitHub Actions workflow YAML files for permissions, timeouts, unpinned refs, and injection."""
+    if not target.exists():
+        return 2, {"passed": False, "path": str(target), "issues": [f"Path not found: {target}"], "findings": []}
+
+    files = sorted(list(target.glob("*.yml")) + list(target.glob("*.yaml"))) if target.is_dir() else [target]
+    if not files:
+        return 0, {"passed": True, "path": str(target), "files_checked": 0, "finding_count": 0, "findings": [], "issues": []}
+
+    findings: list[dict[str, str]] = []
+    for fpath in files:
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        fname = fpath.name
+        if not re.search(r"^\s*permissions\s*:", text, re.MULTILINE):
+            findings.append({"rule": "gha-missing-permissions", "severity": "medium", "target": fname, "message": f"{fname}: missing explicit permissions: block"})
+        if not re.search(r"^\s*timeout-minutes\s*:", text, re.MULTILINE):
+            findings.append({"rule": "gha-missing-timeout", "severity": "low", "target": fname, "message": f"{fname}: jobs missing timeout-minutes:"})
+        for m in re.finditer(r"uses:\s*['\"]?([^'\"\s#]+)['\"]?", text):
+            ref = m.group(1)
+            if "@" in ref and ref.rsplit("@", 1)[-1].lower() in {"main", "master", "head", "latest"}:
+                findings.append({"rule": "gha-unpinned-action", "severity": "high", "target": fname, "message": f"{fname}: action '{ref}' uses mutable branch ref"})
+        for idx, line in enumerate(text.splitlines(), 1):
+            if "run:" in line or "${{ github.event." in line:
+                if re.search(r"\$\{\{\s*github\.event\.(?:issue|pull_request|comment|head_commit)", line):
+                    findings.append({"rule": "gha-script-injection", "severity": "critical", "target": f"{fname}:{idx}", "message": f"{fname}:{idx}: untrusted github.event.* interpolated directly; pass via env:"})
+
+    passed = len(findings) == 0
+    return (0 if passed else 1), {
+        "passed": passed,
+        "path": str(target),
+        "files_checked": len(files),
+        "finding_count": len(findings),
+        "findings": findings,
+        "issues": [f["message"] for f in findings],
+    }
+
+
 def _emit(code: int, payload: dict[str, Any], as_json: bool) -> int:
     if as_json:
         print(json.dumps(payload, indent=2))
@@ -531,8 +677,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_env.add_argument("--check-doppler", action="store_true", help="Verify doppler CLI is installed")
     p_env.add_argument("--json", action="store_true", help="Output JSON report")
 
-    p_srv = sub.add_parser("service-health", help="Probe HTTP URLs, TCP ports, or local-llm preset")
+    p_srv = sub.add_parser("service-health", help="Probe HTTP URLs, liveness/readiness, TCP ports, or local-llm preset")
     p_srv.add_argument("--url", action="append", default=[], help="HTTP health URL to probe")
+    p_srv.add_argument("--liveness-url", action="append", default=[], help="HTTP liveness URL to probe")
+    p_srv.add_argument("--readiness-url", action="append", default=[], help="HTTP readiness URL to probe (503 = loading)")
     p_srv.add_argument("--port", action="append", default=[], help="host:port or port to probe")
     p_srv.add_argument("--preset", choices=["local-llm"], help="Probe standard local LLM ports")
     p_srv.add_argument("--timeout", type=float, default=2.0, help="Probe timeout in seconds")
@@ -548,6 +696,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp = sub.add_parser("compose-lint", help="Lint Docker Compose or systemd unit files for hardening")
     p_cmp.add_argument("file", help="Path to docker-compose.yml or .service file")
     p_cmp.add_argument("--json", action="store_true", help="Output JSON report")
+
+    p_df = sub.add_parser("dockerfile-lint", help="Lint a Dockerfile for non-root USER, pinned FROM, secret & apt hygiene")
+    p_df.add_argument("file", nargs="?", default="Dockerfile", help="Path to Dockerfile")
+    p_df.add_argument("--json", action="store_true", help="Output JSON report")
+
+    p_gha = sub.add_parser("gha-lint", help="Lint GitHub Actions workflows for permissions, timeouts, and injection")
+    p_gha.add_argument("path", nargs="?", default=".github/workflows", help="Workflow file or .github/workflows dir")
+    p_gha.add_argument("--json", action="store_true", help="Output JSON report")
 
     p_llm = sub.add_parser("llm-probe", help="Probe OpenAI-compatible /v1/models and latency/TTFT")
     p_llm.add_argument("url", help="Base URL or /v1/models URL")
@@ -570,7 +726,14 @@ def main(argv: list[str] | None = None) -> int:
         code, payload = run_env_doctor(Path(args.path), required_vars=req, check_doppler=args.check_doppler)
         return _emit(code, payload, args.json)
     if args.command == "service-health":
-        code, payload = run_service_health(urls=args.url, ports=args.port, preset=args.preset, timeout=args.timeout)
+        code, payload = run_service_health(
+            urls=args.url,
+            ports=args.port,
+            preset=args.preset,
+            timeout=args.timeout,
+            liveness_urls=args.liveness_url,
+            readiness_urls=args.readiness_url,
+        )
         return _emit(code, payload, args.json)
     if args.command == "budget-check":
         code, payload = run_budget_check(
@@ -582,6 +745,12 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(code, payload, args.json)
     if args.command == "compose-lint":
         code, payload = run_compose_lint(Path(args.file))
+        return _emit(code, payload, args.json)
+    if args.command == "dockerfile-lint":
+        code, payload = run_dockerfile_lint(Path(args.file))
+        return _emit(code, payload, args.json)
+    if args.command == "gha-lint":
+        code, payload = run_gha_lint(Path(args.path))
         return _emit(code, payload, args.json)
     if args.command == "llm-probe":
         code, payload = run_llm_probe(

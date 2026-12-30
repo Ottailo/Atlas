@@ -42,10 +42,18 @@
     },
     {
       "repo": "replit-datacat",
-      "sha": "309188228774a62e8304839c14df9aaf707eb03",
+      "sha": "309188228774a62e8304839c14df79aaf707eb03",
       "license": "Apache-2.0",
       "mechanisms": [
         "Docker Compose healthcheck, pinned image tags, and localhost bind hygiene"
+      ]
+    },
+    {
+      "repo": "basetenlabs-truss",
+      "sha": "9aaf38ba4fe04f073a2285e0b22b5fe315a24c29",
+      "license": "MIT",
+      "mechanisms": [
+        "liveness vs readiness 503 loading state, Dockerfile secret/non-root/apt hygiene, and GPU VRAM headroom"
       ]
     }
   ]
