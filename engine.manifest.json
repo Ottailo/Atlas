@@ -1,0 +1,52 @@
+{
+  "name": "Atlas",
+  "version": "1.0.0",
+  "description": "Runtime, sandbox, environment hygiene, service health, and resource budget doctor.",
+  "entry": "atlas.py",
+  "runtime": "python",
+  "testCmd": "python -m unittest discover -s tests -p \"test_*.py\"",
+  "personal_use": true,
+  "license": "MIT",
+  "pinnedSources": [
+    {
+      "repo": "OpenSandbox",
+      "sha": "597d80c7199a19789ce1f26f412508f9769db173",
+      "license": "Apache-2.0",
+      "mechanisms": [
+        "Docker/container runtime readiness and sandbox isolation detection"
+      ]
+    },
+    {
+      "repo": "microsandbox",
+      "sha": "181904cde7ac3a9565adb33e9b909470b4c773b2",
+      "license": "Apache-2.0",
+      "mechanisms": [
+        "container/VM hardening checks: non-root user, no-new-privileges, memory limits"
+      ]
+    },
+    {
+      "repo": "grafana-alloy",
+      "sha": "410149295f3f42ba509a86705f73ca3ff5c10242",
+      "license": "Apache-2.0",
+      "mechanisms": [
+        "HTTP readiness probe, systemd service hardening, and TCP endpoint health verification"
+      ]
+    },
+    {
+      "repo": "mudler-LocalAI",
+      "sha": "08c9f98cb7f9360c338142184810cf7bd1dc95fc",
+      "license": "MIT",
+      "mechanisms": [
+        "OpenAI-compatible /v1/models + TTFT probing and RAM/VRAM + KV-cache headroom budget calculation"
+      ]
+    },
+    {
+      "repo": "replit-datacat",
+      "sha": "309188228774a62e8304839c14df9aaf707eb03",
+      "license": "Apache-2.0",
+      "mechanisms": [
+        "Docker Compose healthcheck, pinned image tags, and localhost bind hygiene"
+      ]
+    }
+  ]
+}
