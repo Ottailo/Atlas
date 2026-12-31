@@ -1,7 +1,9 @@
 {
   "name": "Atlas",
-  "version": "1.0.0",
-  "description": "Runtime, sandbox, environment hygiene, service health, and resource budget doctor.",
+  "version": "2.0.0",
+  "studioTier": "build",
+  "maxSourceFiles": 45,
+  "description": "DevOps, container hardening, observability, sandbox, and local LLM ops studio with Dockerfile, Compose, systemd, GHA, and /v1/models TTFT verification.",
   "entry": "atlas.py",
   "runtime": "python",
   "testCmd": "python -m unittest discover -s tests -p \"test_*.py\"",

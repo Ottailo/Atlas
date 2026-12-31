@@ -1,5 +1,6 @@
 import http.server
 import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -216,6 +217,14 @@ class AtlasTests(unittest.TestCase):
                 gha_rules,
                 {"gha-missing-permissions", "gha-missing-timeout", "gha-unpinned-action", "gha-script-injection"},
             )
+
+    def test_studio_installer_check_json(self) -> None:
+        install_py = Path(__file__).resolve().parents[1] / "setup" / "install.py"
+        proc = subprocess.run([sys.executable, str(install_py), "--check", "--json"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["studio"], "Atlas")
+        self.assertIn("core", payload["profiles"])
 
 
 if __name__ == "__main__":

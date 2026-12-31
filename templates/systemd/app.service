@@ -1,0 +1,17 @@
+[Unit]
+Description=Hardened Application Service
+After=network.target
+
+[Service]
+Type=simple
+User=appuser
+WorkingDirectory=/opt/app
+ExecStart=/opt/app/.venv/bin/python /opt/app/main.py
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

@@ -35,8 +35,8 @@ def _probe_binary(name: str, version_arg: str = "--version") -> dict[str, Any]:
         out = (proc.stdout or proc.stderr or "").strip().splitlines()
         if out:
             version = out[0][:120]
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"available": True, "path": path, "version": None, "version_error": str(exc)}
     return {"available": True, "path": path, "version": version}
 
 
